@@ -2,8 +2,8 @@ substitutions:
   friendly_name: "ESP32 Projector Screen"
   device_name: "esp32-projector-screen"
 
-  up_time: 70s
-  down_time: 70s
+  up_time: 38.5s
+  down_time: 34.5s
 
 esphome:
   name: $device_name
@@ -25,7 +25,7 @@ wifi:
 
 ota:
   - platform: esphome
-    password: !secret ota_password
+    encryption:
 
 logger:
 

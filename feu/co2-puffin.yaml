@@ -1,6 +1,11 @@
 substitutions:
   friendly_name: "Co2 Puffin"
   device_name: "co2-puffin"
+  
+  co2_zero_ppm: "500.0"        # at this CO2 value the angle is 0°
+  wobble_start_ppm: "1500.0"   # from this CO2 value on the gimbal wobbles (also: angle = max_angle here)
+  max_angle: "80.0"            # angle at wobble_start_ppm and wobble amplitude (+/- degrees)
+  wobble_period_ms: "5000"     # time spent on each side while wobbling
 
 esphome:
   name: $device_name
@@ -22,7 +27,7 @@ wifi:
 
 ota:
   - platform: esphome
-    password: !secret ota_password
+    encryption:
 
 
 logger:
@@ -61,10 +66,24 @@ uart:
 globals:
   - id: rx_buf
     type: std::vector<uint8_t>
+  # Substitutions are not replaced inside lambdas, so they are passed in via globals
+  - id: g_co2_zero_ppm
+    type: float
+    initial_value: "${co2_zero_ppm}"
+  - id: g_wobble_start_ppm
+    type: float
+    initial_value: "${wobble_start_ppm}"
+  - id: g_max_angle
+    type: float
+    initial_value: "${max_angle}"
+  - id: g_wobble_period_ms
+    type: uint32_t
+    initial_value: "${wobble_period_ms}"
 
 
+ 
 script:
-  # Sendet STorM32 RC-Kommando CMD_SETANGLES (#17):
+  # Sends the STorM32 RC command CMD_SETANGLE (#17):
   # 0xFA | len=14 | cmd=0x11 | pitch(f32) roll(f32) yaw(f32) | flags=0 | type=0 | crc16-x25 (LSB first)
   - id: send_angles
     mode: queued
@@ -72,7 +91,7 @@ script:
       roll: float
     then:
       - lambda: |-
-          // Pitch/Yaw hier fest eintragen (Grad), CMD_SETANGLES setzt alle 3 Achsen
+          // Set pitch/yaw here (degrees), CMD_SETANGLE always sets all 3 axes
           const float pitch = 0.0f;
           const float yaw = 0.0f;
           uint8_t buf[19];
@@ -84,7 +103,7 @@ script:
           memcpy(&buf[11], &yaw, 4);
           buf[15] = 0;  // flags
           buf[16] = 0;  // type
-          // CRC x25 (wie MAVLink) ueber len, cmd, payload (ohne Startbyte)
+          // CRC x25 (as in MAVLink) over len, cmd, payload (without start byte)
           uint16_t crc = 0xFFFF;
           for (int i = 1; i < 17; i++) {
             uint8_t tmp = buf[i] ^ (uint8_t)(crc & 0xFF);
@@ -94,10 +113,45 @@ script:
           buf[17] = crc & 0xFF;
           buf[18] = (crc >> 8) & 0xFF;
           id(gimbal_uart).write_array(buf, sizeof(buf));
+ 
+  # Sends the STorM32 RC command CMD_SETSTANDBY (#14):
+  # 0xFA | len=1 | cmd=0x0E | state (0 = off, 1 = on) | crc16-x25 (LSB first)
+  - id: send_standby
+    mode: queued
+    parameters:
+      standby: bool
+    then:
+      - lambda: |-
+          uint8_t buf[6] = {0xFA, 0x01, 0x0E, (uint8_t)(standby ? 1 : 0), 0, 0};
+          uint16_t crc = 0xFFFF;
+          for (int i = 1; i < 4; i++) {
+            uint8_t tmp = buf[i] ^ (uint8_t)(crc & 0xFF);
+            tmp ^= (tmp << 4);
+            crc = (crc >> 8) ^ ((uint16_t) tmp << 8) ^ ((uint16_t) tmp << 3) ^ (tmp >> 4);
+          }
+          buf[4] = crc & 0xFF;
+          buf[5] = (crc >> 8) & 0xFF;
+          id(gimbal_uart).write_array(buf, sizeof(buf));
 
 
 
 switch:
+  # Standby: sends CMD_SETSTANDBY (#14) to the gimbal. While on, no angle commands are sent.
+  - platform: template
+    name: "Gimbal Standby"
+    id: gimbal_standby
+    icon: mdi:sleep
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - script.execute:
+          id: send_standby
+          standby: true
+    turn_off_action:
+      - script.execute:
+          id: send_standby
+          standby: false
+
   # Manual mode: angle comes from the slider instead of the CO2 value (takes priority over everything else)
   - platform: template
     name: "Gimbal Manual Mode"
@@ -198,33 +252,45 @@ text_sensor:
     entity_category: diagnostic
 
 
-interval:
 
+interval:
+  # Calculate the roll angle and send it to the gimbal every second
+  # (the periodic sending also recovers from a gimbal restart)
+  #   <= co2_zero_ppm          ->   0°
+  #   co2_zero..wobble_start   ->   0°..max_angle (linear)
+  #   > wobble_start_ppm       ->   alternate between +max_angle and -max_angle
+  # Priority: 1. manual mode (slider), 2. wobble simulation, 3. CO2 value
   - interval: 1s
     then:
       - lambda: |-
           float ppm = id(co2_ppm).state;
+          float zero = id(g_co2_zero_ppm);
+          float start = id(g_wobble_start_ppm);
+          float amax = id(g_max_angle);
           float angle = 0.0f;
-          bool wobble = ((millis() / 5000) % 2) == 0;
+          bool wobble = ((millis() / id(g_wobble_period_ms)) % 2) == 0;
           if (id(manual_mode).state) {
             angle = id(manual_roll).state;
           } else if (id(simulate_wobble).state) {
-            angle = wobble ? 80.0f : -80.0f;
+            angle = wobble ? amax : -amax;
           } else if (!std::isnan(ppm)) {
-            if (ppm > 1000.0f) {
-              angle = wobble ? 80.0f : -80.0f;
+            if (ppm > start) {
+              angle = wobble ? amax : -amax;
             } else {
-              angle = (ppm - 500.0f) / 500.0f * 80.0f;
-              angle = fmaxf(0.0f, fminf(80.0f, angle));
+              angle = (ppm - zero) / (start - zero) * amax;
+              angle = fmaxf(0.0f, fminf(amax, angle));
             }
           }
           id(gimbal_roll_target).publish_state(angle);
-      - script.execute:
-          id: send_angles
-          roll: !lambda 'return id(gimbal_roll_target).state;'
-
-
-
+      # No angle commands while the gimbal is in standby
+      - if:
+          condition:
+            switch.is_off: gimbal_standby
+          then:
+            - script.execute:
+                id: send_angles
+                roll: !lambda 'return id(gimbal_roll_target).state;'
+ 
   # Request live data: CMD_GETDATA (#5), type 0 -> 0xFA 0x01 0x05 0x00 crc
   - interval: 1s
     then:
@@ -239,16 +305,15 @@ interval:
           req[4] = crc & 0xFF;
           req[5] = (crc >> 8) & 0xFF;
           id(gimbal_uart).write_array(req, sizeof(req));
-
-
- # Read and evaluate responses (0xFB ...)
+ 
+  # Read and evaluate responses (0xFB ...)
   - interval: 20ms
     then:
       - lambda: |-
           static uint32_t last_rx = 0;
           auto &buf = id(rx_buf);
           uint32_t now = millis();
-          if (!buf.empty() && now - last_rx > 300) buf.clear();  // Timeout -> Resync
+          if (!buf.empty() && now - last_rx > 300) buf.clear();  // timeout -> resync
           uint8_t b;
           while (id(gimbal_uart).available()) {
             id(gimbal_uart).read_byte(&b);
@@ -259,8 +324,8 @@ interval:
             size_t total = 3 + buf[1] + 2;
             if (total > 120) { buf.clear(); continue; }
             if (buf.size() < total) continue;
-
-            // CRC pruefen (x25 ueber len, cmd, payload)
+ 
+            // Verify CRC (x25 over len, cmd, payload)
             uint16_t crc = 0xFFFF;
             for (size_t i = 1; i < total - 2; i++) {
               uint8_t tmp = buf[i] ^ (uint8_t)(crc & 0xFF);
@@ -268,21 +333,21 @@ interval:
               crc = (crc >> 8) ^ ((uint16_t) tmp << 8) ^ ((uint16_t) tmp << 3) ^ (tmp >> 4);
             }
             uint16_t rx_crc = buf[total - 2] | (buf[total - 1] << 8);
-
+ 
             if (crc != rx_crc) {
-              ESP_LOGW("storm32", "CRC-Fehler in Antwort (cmd %u)", buf[2]);
+              ESP_LOGW("storm32", "CRC error in response (cmd %u)", buf[2]);
             } else if (buf[2] == 0x05 && buf[1] >= 34) {
-              // Antwort auf CMD_GETDATA: 0xFB len 0x05 type 0x00 data... (Daten ab Index 5)
+              // Response to CMD_GETDATA: 0xFB len 0x05 type 0x00 data... (data starts at index 5)
               const uint8_t *d = &buf[5];
               auto u16 = [&](int off) -> uint16_t { return d[off] | (d[off + 1] << 8); };
               uint16_t state = u16(0);
-              // Layout der 'd'/GETDATA-Daten (o323bgc, V1): state, status, status2,
+              // Layout of the 'd'/GETDATA data (o323bgc, V1): state, status, status2,
               // i2c errors, lipo_voltage (mV), timestamp, cycle time, gyro(3), acc(3),
               // R(3), IMU1 angles pitch/roll/yaw (0.01 deg), ...
               uint16_t errors = u16(6);
               float volt = u16(8) / 1000.0f;
               float roll_act = (int16_t) u16(34) / 100.0f;
-
+ 
               const char *st;
               switch (state) {
                 case 0: st = "STARTUP_MOTORS"; break;
@@ -298,10 +363,11 @@ interval:
               char txt[48];
               snprintf(txt, sizeof(txt), "State is %s", st);
               id(gimbal_state_text).publish_state(txt);
-
+ 
               id(gimbal_voltage).publish_state(volt);
               id(gimbal_roll_actual).publish_state(roll_act);
               id(gimbal_i2c_errors).publish_state(errors);
             }
             buf.clear();
           }
+ 
